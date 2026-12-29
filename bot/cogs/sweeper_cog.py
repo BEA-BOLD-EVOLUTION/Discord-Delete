@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 from .. import archive
 from ..db import ChannelRule, Database
+from ..ui.config_panel import MODE_LABELS
 
 log = logging.getLogger(__name__)
 
@@ -20,17 +21,92 @@ log = logging.getLogger(__name__)
 BULK_DELETE_MAX_AGE = dt.timedelta(days=14)
 BULK_DELETE_BATCH = 100
 
+# Everything a sweep needs in a channel. Without Read Message History, Discord
+# returns an empty history instead of an error, so this must be checked upfront.
+REQUIRED_PERMISSIONS = {
+    "view_channel": "View Channel",
+    "read_message_history": "Read Message History",
+    "manage_messages": "Manage Messages",
+}
+# Keeps the /sweep summary under Discord's 2000-character message limit.
+MAX_PROBLEMS_SHOWN = 10
+
+
+def missing_permissions(permissions: discord.Permissions) -> list[str]:
+    """Display names of the permissions a sweep needs but doesn't have."""
+    return [
+        label
+        for name, label in REQUIRED_PERMISSIONS.items()
+        if not getattr(permissions, name)
+    ]
+
 
 @dataclass
 class SweepResult:
     archived: int = 0
     deleted: int = 0
     errors: int = 0
+    # User-facing reasons a channel could not be swept.
+    problems: list[str] = field(default_factory=list)
 
     def add(self, other: "SweepResult") -> None:
         self.archived += other.archived
         self.deleted += other.deleted
         self.errors += other.errors
+        self.problems.extend(other.problems)
+
+
+def build_summary(title: str, total: SweepResult) -> str:
+    """Render a sweep's outcome for the admin who ran it."""
+    summary = (
+        f"{title}\n"
+        f"• Archived: **{total.archived}**\n"
+        f"• Deleted: **{total.deleted}**"
+    )
+    if total.errors:
+        summary += f"\n• Errors: **{total.errors}** (see logs)"
+    if total.problems:
+        summary += "\n\n⚠️ **Not swept:**"
+        for problem in total.problems[:MAX_PROBLEMS_SHOWN]:
+            summary += f"\n• {problem}"
+        hidden = len(total.problems) - MAX_PROBLEMS_SHOWN
+        if hidden > 0:
+            summary += f"\n• …and {hidden} more"
+    return summary
+
+
+class ClearConfirmView(discord.ui.View):
+    """Confirmation for ``/clear``. Nothing is deleted until it's pressed."""
+
+    def __init__(
+        self, cog: "SweeperCog", channel: discord.TextChannel, rule: ChannelRule
+    ) -> None:
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.channel = channel
+        self.rule = rule
+
+    @discord.ui.button(label="Delete messages", style=discord.ButtonStyle.danger)
+    async def confirm(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        # Stop first so a double-click can't start a second run.
+        self.stop()
+        await interaction.response.edit_message(
+            content=f"🧹 Clearing {self.channel.mention}… Messages over 14 days "
+            "old are deleted one at a time, so this can take a while.",
+            view=None,
+        )
+        await self.cog.clear_channel(interaction, self.channel, self.rule)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        self.stop()
+        await interaction.response.edit_message(
+            content="Cancelled. Nothing was deleted.", view=None
+        )
 
 
 class SweeperCog(commands.Cog):
@@ -158,6 +234,9 @@ class SweeperCog(commands.Cog):
                 "Channel %d is already being swept; skipping this run.",
                 rule.channel_id,
             )
+            result.problems.append(
+                f"<#{rule.channel_id}>: another sweep is already running here."
+            )
             return result
         self._active_channels.add(rule.channel_id)
         try:
@@ -172,9 +251,26 @@ class SweeperCog(commands.Cog):
                 ) as exc:
                     log.warning("Cannot access channel %d: %s", rule.channel_id, exc)
                     result.errors += 1
+                    result.problems.append(
+                        f"<#{rule.channel_id}>: I can't open this channel. "
+                        "Check that I have **View Channel**."
+                    )
                     return result
 
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                return result
+
+            missing = missing_permissions(channel.permissions_for(channel.guild.me))
+            if missing:
+                log.warning(
+                    "Channel %d not swept; missing permissions: %s",
+                    rule.channel_id,
+                    ", ".join(missing),
+                )
+                result.errors += 1
+                result.problems.append(
+                    f"<#{rule.channel_id}>: I'm missing **{', '.join(missing)}**."
+                )
                 return result
 
             now = dt.datetime.now(dt.timezone.utc)
@@ -333,14 +429,118 @@ class SweeperCog(commands.Cog):
                         "Failed to write deletion log for channel %d.", rule.channel_id
                     )
 
-        summary = (
-            f"🧹 Sweep complete across **{len(rules)}** channel(s):\n"
-            f"• Archived: **{total.archived}**\n"
-            f"• Deleted: **{total.deleted}**"
+        summary = build_summary(
+            f"🧹 Sweep complete across **{len(rules)}** channel(s):", total
         )
-        if total.errors:
-            summary += f"\n• Errors: **{total.errors}** (see logs)"
         await interaction.followup.send(summary, ephemeral=True)
+
+    @app_commands.command(
+        name="clear",
+        description="Delete all messages of any age in a channel, once. Asks you to confirm.",
+    )
+    @app_commands.describe(
+        channel="The channel to empty.",
+        mode="Whether to save a copy of the messages first.",
+        include_pinned="Also delete pinned messages (default: no, pins are kept).",
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name=label, value=value)
+            for value, label in MODE_LABELS.items()
+        ]
+    )
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def clear(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        mode: app_commands.Choice[str],
+        include_pinned: bool = False,
+    ) -> None:
+        # The command check covers the channel it was typed in, not the target.
+        if not channel.permissions_for(interaction.user).manage_messages:
+            await interaction.response.send_message(
+                f"🚫 You need **Manage Messages** in {channel.mention}.",
+                ephemeral=True,
+            )
+            return
+        missing = missing_permissions(channel.permissions_for(channel.guild.me))
+        if missing:
+            await interaction.response.send_message(
+                f"⚠️ I can't clear {channel.mention}. I'm missing "
+                f"**{', '.join(missing)}** there.",
+                ephemeral=True,
+            )
+            return
+
+        # A one-off rule that is never saved: age 0 matches every message.
+        rule = ChannelRule(
+            guild_id=channel.guild.id,
+            channel_id=channel.id,
+            max_age_seconds=0,
+            mode=mode.value,
+            skip_pinned=not include_pinned,
+            enabled=True,
+            run_every_seconds=0,
+            last_run_at=None,
+        )
+        target = (
+            "every message, **including pinned ones,**"
+            if include_pinned
+            else "every message **except pinned ones**"
+        )
+        copy = (
+            f"A copy is kept in the bot's database for {self.retention_days} days."
+            if mode.value == "archive_delete"
+            else "**No copy is kept.**"
+        )
+        await interaction.response.send_message(
+            f"⚠️ Delete {target} in {channel.mention}, however old or new? {copy} "
+            "This can't be undone in Discord.",
+            view=ClearConfirmView(self, channel, rule),
+            ephemeral=True,
+        )
+
+    async def clear_channel(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        rule: ChannelRule,
+    ) -> None:
+        """Empty a channel after confirmation, then record and report it."""
+        result = await self._run_sweep(rule)
+        log.info(
+            "Cleared channel %d: archived=%d deleted=%d errors=%d",
+            channel.id,
+            result.archived,
+            result.deleted,
+            result.errors,
+        )
+        if result.deleted > 0:
+            try:
+                await self.db.log_deletion(
+                    guild_id=rule.guild_id,
+                    channel_id=channel.id,
+                    user_id=interaction.user.id,
+                    user_name=str(interaction.user),
+                    message_count=result.deleted,
+                    deletion_type="manual",
+                    criteria=f"all messages mode={rule.mode}",
+                )
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "Failed to write deletion log for channel %d.", channel.id
+                )
+        try:
+            await interaction.followup.send(
+                build_summary(f"🧹 Finished clearing {channel.mention}:", result),
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            # Discord only accepts replies for 15 minutes; /logs has the result.
+            log.info("Could not report the finished clear of channel %d.", channel.id)
 
     async def cog_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
