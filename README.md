@@ -35,8 +35,7 @@ minutes of inactivity.
 ## Slash commands (advanced)
 
 Prefer typing, or scripting config? The slash commands do the same thing. All
-require the **Manage Messages** permission, except `/clear`, which requires
-**Administrator**.
+require the **Administrator** permission.
 
 | Command | Description |
 | --- | --- |

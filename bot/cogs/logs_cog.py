@@ -31,9 +31,9 @@ class LogsCog(commands.Cog):
     @app_commands.describe(
         limit=f"Number of entries to show (1–{_MAX_LIMIT}, default {_DEFAULT_LIMIT}).",
     )
-    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def deletion_logs(
         self,
         interaction: discord.Interaction,
@@ -92,7 +92,7 @@ class LogsCog(commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         if isinstance(error, app_commands.MissingPermissions):
-            message = "🚫 You need the **Manage Messages** permission to do that."
+            message = "🚫 You need the **Administrator** permission to do that."
         else:
             log.exception("Unhandled app command error", exc_info=error)
             message = "⚠️ Something went wrong handling that command."
