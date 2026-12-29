@@ -30,7 +30,7 @@ class ConfigCog(commands.Cog):
     aging = app_commands.Group(
         name="aging",
         description="Configure automatic message aging for channels.",
-        default_permissions=discord.Permissions(manage_messages=True),
+        default_permissions=discord.Permissions(administrator=True),
         guild_only=True,
     )
 
@@ -48,7 +48,7 @@ class ConfigCog(commands.Cog):
             app_commands.Choice(name="Delete only", value="delete"),
         ]
     )
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def set_rule(
         self,
         interaction: discord.Interaction,
@@ -91,7 +91,7 @@ class ConfigCog(commands.Cog):
 
     @aging.command(name="disable", description="Stop aging messages in a channel.")
     @app_commands.describe(channel="The channel to stop managing.")
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def disable_rule(
         self, interaction: discord.Interaction, channel: discord.TextChannel
     ) -> None:
@@ -104,7 +104,7 @@ class ConfigCog(commands.Cog):
 
     @aging.command(name="status", description="Show the aging rule for a channel.")
     @app_commands.describe(channel="The channel to inspect (defaults to here).")
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def status(
         self,
         interaction: discord.Interaction,
@@ -138,7 +138,7 @@ class ConfigCog(commands.Cog):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @aging.command(name="list", description="List all aging rules in this server.")
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def list_rules(self, interaction: discord.Interaction) -> None:
         rules = await self.db.list_rules(interaction.guild_id)
         if not rules:
@@ -171,9 +171,9 @@ class ConfigCog(commands.Cog):
         description="Open an interactive panel to configure a channel's cleanup.",
     )
     @app_commands.describe(channel="Optionally preselect a channel to edit.")
-    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def setup_panel(
         self,
         interaction: discord.Interaction,
@@ -219,7 +219,7 @@ class ConfigCog(commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         if isinstance(error, app_commands.MissingPermissions):
-            message = "🚫 You need the **Manage Messages** permission to do that."
+            message = "🚫 You need the **Administrator** permission to do that."
         else:
             log.exception("Unhandled app command error", exc_info=error)
             message = "⚠️ Something went wrong handling that command."

@@ -378,9 +378,9 @@ class SweeperCog(commands.Cog):
     @app_commands.describe(
         channel="Sweep just this channel (defaults to all configured channels)."
     )
-    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def sweep_now(
         self,
         interaction: discord.Interaction,

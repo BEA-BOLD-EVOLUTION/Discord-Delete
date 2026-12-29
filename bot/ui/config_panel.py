@@ -355,9 +355,9 @@ class ConfigPanelView(discord.ui.View):
             )
             return False
         perms = getattr(interaction.user, "guild_permissions", None)
-        if perms is None or not perms.manage_messages:
+        if perms is None or not perms.administrator:
             await interaction.response.send_message(
-                "🚫 You need the **Manage Messages** permission.", ephemeral=True
+                "🚫 You need the **Administrator** permission.", ephemeral=True
             )
             return False
         return True
