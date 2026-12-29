@@ -45,6 +45,7 @@ require the **Manage Messages** permission.
 | `/aging status [channel:<#channel>]` | Show a channel's current rule. |
 | `/aging list` | List all rules in the server. |
 | `/sweep [channel:<#channel>]` | Run the sweep now — one channel, or all configured channels. |
+| `/clear channel:<#channel> mode:<archive_delete\|delete> [include_pinned:<bool>]` | Delete all messages of any age in a channel once, after you confirm. Keeps pins unless `include_pinned` is on. Doesn't change the channel's rule. |
 
 If the bot lacks **View Channel**, **Read Message History** or **Manage
 Messages** in a channel, `/sweep` skips it and lists what's missing. Scheduled

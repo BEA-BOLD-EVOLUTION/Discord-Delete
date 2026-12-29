@@ -1,11 +1,17 @@
 """No-network tests for the sweeper's per-message delete outcomes."""
 
+import datetime as dt
 from types import SimpleNamespace
 
 import discord
 import pytest
 
-from bot.cogs.sweeper_cog import SweeperCog, SweepResult, missing_permissions
+from bot.cogs.sweeper_cog import (
+    ClearConfirmView,
+    SweeperCog,
+    SweepResult,
+    missing_permissions,
+)
 
 
 def _make_cog():
@@ -143,3 +149,102 @@ async def test_sweep_command_shows_missing_permission():
     assert "Not swept" in sent[0]
     assert "<#0>: nope" in sent[0]
     assert "…and 2 more" in sent[0]
+
+
+class ClearableChannel(FakeTextChannel):
+    """Holds messages of mixed ages, one of them pinned."""
+
+    __slots__ = ("messages", "gone")
+
+    def __init__(self, perms=None):
+        super().__init__(perms or discord.Permissions(**ALL_REQUIRED))
+        self.guild.id = 111
+        self.gone = []
+        now = dt.datetime.now(dt.timezone.utc)
+        self.messages = [
+            self._message(1, now - dt.timedelta(days=400)),
+            self._message(2, now - dt.timedelta(days=2), pinned=True),
+            self._message(3, now - dt.timedelta(seconds=5)),
+        ]
+
+    def _message(self, id_, created_at, pinned=False):
+        async def delete():
+            self.gone.append(id_)
+
+        return SimpleNamespace(
+            id=id_, created_at=created_at, pinned=pinned, delete=delete
+        )
+
+    async def history(self, *, before, **kwargs):
+        for message in self.messages:
+            if message.created_at < before:
+                yield message
+
+    async def delete_messages(self, messages):
+        self.gone.extend(m.id for m in messages)
+
+
+class ClearInteraction:
+    def __init__(self):
+        self.user = SimpleNamespace(id=7)
+        self.response = self.followup = self
+        self.sent = []
+        self.view = None
+
+    async def send_message(self, text, *, view=None, **kwargs):
+        self.sent.append(text)
+        self.view = view
+
+    async def edit_message(self, *, content, **kwargs):
+        self.sent.append(content)
+
+    async def send(self, text, **kwargs):
+        self.sent.append(text)
+
+
+async def _open_clear(channel, include_pinned=False):
+    logged = []
+
+    async def log_deletion(**kwargs):
+        logged.append(kwargs)
+
+    cog = _make_cog()
+    cog._active_channels = set()
+    cog.retention_days = 90
+    # No rule methods here: /clear must never touch the saved schedule.
+    cog.db = SimpleNamespace(log_deletion=log_deletion)
+    cog.bot = SimpleNamespace(get_channel=lambda _id: channel)
+    interaction = ClearInteraction()
+    mode = discord.app_commands.Choice(name="Delete only", value="delete")
+    await SweeperCog.clear.callback(cog, interaction, channel, mode, include_pinned)
+    return interaction, logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_pinned,expected", [(False, [1, 3]), (True, [1, 2, 3])])
+async def test_clear_deletes_everything_after_confirmation(include_pinned, expected):
+    channel = ClearableChannel()
+    interaction, logged = await _open_clear(channel, include_pinned)
+    assert isinstance(interaction.view, ClearConfirmView)
+    assert channel.gone == []
+
+    await interaction.view.confirm.callback(interaction)
+    assert sorted(channel.gone) == expected
+    assert logged[0]["message_count"] == len(expected)
+    assert f"Deleted: **{len(expected)}**" in interaction.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_clear_cancel_deletes_nothing():
+    channel = ClearableChannel()
+    interaction, logged = await _open_clear(channel)
+    await interaction.view.cancel.callback(interaction)
+    assert channel.gone == [] and logged == []
+
+
+@pytest.mark.asyncio
+async def test_clear_refuses_without_permission_in_target_channel():
+    channel = ClearableChannel(discord.Permissions(view_channel=True))
+    interaction, _ = await _open_clear(channel)
+    assert interaction.view is None
+    assert "You need" in interaction.sent[0]
