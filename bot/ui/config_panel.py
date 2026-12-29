@@ -209,7 +209,7 @@ def _channel_defaults(channel_id: int | None) -> list[discord.SelectDefaultValue
 class _ChannelSelect(discord.ui.ChannelSelect):
     def __init__(self, state: PanelState) -> None:
         super().__init__(
-            channel_types=[discord.ChannelType.text],
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
             placeholder="Select a channel…",
             min_values=1,
             max_values=1,
