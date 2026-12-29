@@ -46,6 +46,10 @@ require the **Manage Messages** permission.
 | `/aging list` | List all rules in the server. |
 | `/sweep [channel:<#channel>]` | Run the sweep now — one channel, or all configured channels. |
 
+If the bot lacks **View Channel**, **Read Message History** or **Manage
+Messages** in a channel, `/sweep` skips it and lists what's missing. Scheduled
+sweeps write the same warning to the logs.
+
 **Durations** accept compact forms: `30d`, `12h`, `45m`, `90s`, `2w`, or
 combinations like `1d12h`. A bare number is seconds.
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
@@ -20,17 +20,39 @@ log = logging.getLogger(__name__)
 BULK_DELETE_MAX_AGE = dt.timedelta(days=14)
 BULK_DELETE_BATCH = 100
 
+# Everything a sweep needs in a channel. Without Read Message History, Discord
+# returns an empty history instead of an error, so this must be checked upfront.
+REQUIRED_PERMISSIONS = {
+    "view_channel": "View Channel",
+    "read_message_history": "Read Message History",
+    "manage_messages": "Manage Messages",
+}
+# Keeps the /sweep summary under Discord's 2000-character message limit.
+MAX_PROBLEMS_SHOWN = 10
+
+
+def missing_permissions(permissions: discord.Permissions) -> list[str]:
+    """Display names of the permissions a sweep needs but doesn't have."""
+    return [
+        label
+        for name, label in REQUIRED_PERMISSIONS.items()
+        if not getattr(permissions, name)
+    ]
+
 
 @dataclass
 class SweepResult:
     archived: int = 0
     deleted: int = 0
     errors: int = 0
+    # User-facing reasons a channel could not be swept.
+    problems: list[str] = field(default_factory=list)
 
     def add(self, other: "SweepResult") -> None:
         self.archived += other.archived
         self.deleted += other.deleted
         self.errors += other.errors
+        self.problems.extend(other.problems)
 
 
 class SweeperCog(commands.Cog):
@@ -172,9 +194,26 @@ class SweeperCog(commands.Cog):
                 ) as exc:
                     log.warning("Cannot access channel %d: %s", rule.channel_id, exc)
                     result.errors += 1
+                    result.problems.append(
+                        f"<#{rule.channel_id}>: I can't open this channel. "
+                        "Check that I have **View Channel**."
+                    )
                     return result
 
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                return result
+
+            missing = missing_permissions(channel.permissions_for(channel.guild.me))
+            if missing:
+                log.warning(
+                    "Channel %d not swept; missing permissions: %s",
+                    rule.channel_id,
+                    ", ".join(missing),
+                )
+                result.errors += 1
+                result.problems.append(
+                    f"<#{rule.channel_id}>: I'm missing **{', '.join(missing)}**."
+                )
                 return result
 
             now = dt.datetime.now(dt.timezone.utc)
@@ -340,6 +379,13 @@ class SweeperCog(commands.Cog):
         )
         if total.errors:
             summary += f"\n• Errors: **{total.errors}** (see logs)"
+        if total.problems:
+            summary += "\n\n⚠️ **Not swept:**"
+            for problem in total.problems[:MAX_PROBLEMS_SHOWN]:
+                summary += f"\n• {problem}"
+            hidden = len(total.problems) - MAX_PROBLEMS_SHOWN
+            if hidden > 0:
+                summary += f"\n• …and {hidden} more"
         await interaction.followup.send(summary, ephemeral=True)
 
     async def cog_app_command_error(
