@@ -243,8 +243,34 @@ async def test_clear_cancel_deletes_nothing():
 
 
 @pytest.mark.asyncio
-async def test_clear_refuses_without_permission_in_target_channel():
+async def test_clear_reports_missing_bot_permission():
     channel = ClearableChannel(discord.Permissions(view_channel=True))
     interaction, _ = await _open_clear(channel)
     assert interaction.view is None
-    assert "You need" in interaction.sent[0]
+    assert "I'm missing" in interaction.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_clear_is_admin_only():
+    (check,) = [
+        c for c in SweeperCog.clear.checks if "has_permissions" in c.__qualname__
+    ]
+    admin = SimpleNamespace(permissions=discord.Permissions.all())
+    assert await discord.utils.maybe_coroutine(check, admin) is True
+
+    # Every permission except Administrator is still not enough.
+    perms = discord.Permissions.all()
+    perms.administrator = False
+    with pytest.raises(discord.app_commands.MissingPermissions) as caught:
+        await discord.utils.maybe_coroutine(check, SimpleNamespace(permissions=perms))
+
+    sent = []
+
+    async def send_message(text, **kwargs):
+        sent.append(text)
+
+    interaction = SimpleNamespace(
+        response=SimpleNamespace(is_done=lambda: False, send_message=send_message)
+    )
+    await _make_cog().cog_app_command_error(interaction, caught.value)
+    assert "**Administrator**" in sent[0]

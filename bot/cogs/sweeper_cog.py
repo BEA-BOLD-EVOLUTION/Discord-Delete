@@ -449,9 +449,9 @@ class SweeperCog(commands.Cog):
             for value, label in MODE_LABELS.items()
         ]
     )
-    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
-    @app_commands.checks.has_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(administrator=True)
     async def clear(
         self,
         interaction: discord.Interaction,
@@ -459,13 +459,6 @@ class SweeperCog(commands.Cog):
         mode: app_commands.Choice[str],
         include_pinned: bool = False,
     ) -> None:
-        # The command check covers the channel it was typed in, not the target.
-        if not channel.permissions_for(interaction.user).manage_messages:
-            await interaction.response.send_message(
-                f"🚫 You need **Manage Messages** in {channel.mention}.",
-                ephemeral=True,
-            )
-            return
         missing = missing_permissions(channel.permissions_for(channel.guild.me))
         if missing:
             await interaction.response.send_message(
@@ -546,7 +539,10 @@ class SweeperCog(commands.Cog):
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         if isinstance(error, app_commands.MissingPermissions):
-            message = "🚫 You need the **Manage Messages** permission to do that."
+            needed = ", ".join(
+                name.replace("_", " ").title() for name in error.missing_permissions
+            )
+            message = f"🚫 You need the **{needed}** permission to do that."
         else:
             log.exception("Unhandled app command error", exc_info=error)
             message = "⚠️ Something went wrong handling that command."
