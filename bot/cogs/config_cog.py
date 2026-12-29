@@ -179,6 +179,8 @@ class ConfigCog(commands.Cog):
         interaction: discord.Interaction,
         channel: discord.TextChannel | None = None,
     ) -> None:
+        # Discord drops the interaction after 3s, so acknowledge before the DB.
+        await interaction.response.defer(ephemeral=True)
         state = PanelState()
         if channel is not None:
             state.channel_id = channel.id
@@ -193,10 +195,9 @@ class ConfigCog(commands.Cog):
         view = ConfigPanelView(
             self.db, interaction.guild_id, interaction.user.id, state
         )
-        await interaction.response.send_message(
-            embed=build_panel_embed(state), view=view, ephemeral=True
+        view.message = await interaction.edit_original_response(
+            embed=build_panel_embed(state), view=view
         )
-        view.message = await interaction.original_response()
 
     # -- lifecycle cleanup -----------------------------------------------
 
