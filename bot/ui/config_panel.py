@@ -195,13 +195,25 @@ class DurationModal(discord.ui.Modal):
         await self.panel.refresh(interaction)
 
 
+def _channel_defaults(channel_id: int | None) -> list[discord.SelectDefaultValue]:
+    """Preselect the chosen channel so the menu keeps showing it on redraw."""
+    if channel_id is None:
+        return []
+    return [
+        discord.SelectDefaultValue(
+            id=channel_id, type=discord.SelectDefaultValueType.channel
+        )
+    ]
+
+
 class _ChannelSelect(discord.ui.ChannelSelect):
-    def __init__(self) -> None:
+    def __init__(self, state: PanelState) -> None:
         super().__init__(
             channel_types=[discord.ChannelType.text],
             placeholder="Select a channel…",
             min_values=1,
             max_values=1,
+            default_values=_channel_defaults(state.channel_id),
             row=0,
         )
 
@@ -315,7 +327,7 @@ class ConfigPanelView(discord.ui.View):
         self.state = state
         self.message: discord.Message | None = None
 
-        self.channel_select = _ChannelSelect()
+        self.channel_select = _ChannelSelect(state)
         self.mode_select = _ModeSelect(state)
         self.age_select = _AgeSelect(state)
         self.freq_select = _FreqSelect(state)
@@ -359,12 +371,29 @@ class ConfigPanelView(discord.ui.View):
             except discord.HTTPException:
                 pass
 
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[Any],
+    ) -> None:
+        log.error("Setup panel action failed on %r", item, exc_info=error)
+        message = "⚠️ Something went wrong. Run `/setup` and try again."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            log.warning("Could not report the setup panel error to the user.")
+
     # -- rendering --------------------------------------------------------
 
     def _sync_controls(self) -> None:
         self.save_button.disabled = not self.state.is_complete()
         self.disable_button.disabled = self.state.channel_id is None
         self.skip_button.label = _skip_label(self.state)
+        self.channel_select.default_values = _channel_defaults(self.state.channel_id)
         self.mode_select.options = _mode_options(self.state.mode)
         self.age_select.options = _duration_options(
             AGE_PRESETS, self.state.max_age_seconds
@@ -375,17 +404,21 @@ class ConfigPanelView(discord.ui.View):
 
     async def refresh(self, interaction: discord.Interaction) -> None:
         self._sync_controls()
-        await interaction.response.edit_message(
-            embed=build_panel_embed(self.state), view=self
-        )
+        embed = build_panel_embed(self.state)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self)
 
     # -- actions ----------------------------------------------------------
 
     async def on_channel_selected(
         self, interaction: discord.Interaction, channel_id: int
     ) -> None:
-        self.state.channel_id = channel_id
+        # Discord drops the interaction after 3s, so acknowledge before the DB.
+        await interaction.response.defer()
         existing = await self.db.get_rule(channel_id)
+        self.state.channel_id = channel_id
         if existing is not None:
             self.state.max_age_seconds = existing.max_age_seconds
             self.state.mode = existing.mode
@@ -402,6 +435,7 @@ class ConfigPanelView(discord.ui.View):
                 "⚠️ Pick a channel and a max age first.", ephemeral=True
             )
             return
+        await interaction.response.defer()
         await persist_state(self.db, self.guild_id, self.state)
         for item in self.children:
             item.disabled = True
@@ -412,7 +446,7 @@ class ConfigPanelView(discord.ui.View):
             f"**{humanize_duration(self.state.run_every_seconds)}**"
             f"{' (skipping pinned)' if self.state.skip_pinned else ''}."
         )
-        await interaction.response.edit_message(content=summary, embed=None, view=self)
+        await interaction.edit_original_response(content=summary, embed=None, view=self)
         self.stop()
 
     async def on_disable(self, interaction: discord.Interaction) -> None:
@@ -421,6 +455,7 @@ class ConfigPanelView(discord.ui.View):
                 "⚠️ Select a channel first.", ephemeral=True
             )
             return
+        await interaction.response.defer()
         existed = await self.db.disable_rule(self.state.channel_id)
         for item in self.children:
             item.disabled = True
@@ -429,5 +464,5 @@ class ConfigPanelView(discord.ui.View):
             if existed
             else f"ℹ️ <#{self.state.channel_id}> had no rule to disable."
         )
-        await interaction.response.edit_message(content=msg, embed=None, view=self)
+        await interaction.edit_original_response(content=msg, embed=None, view=self)
         self.stop()

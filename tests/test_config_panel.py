@@ -6,6 +6,7 @@ from bot.ui.config_panel import (
     DEFAULT_MODE,
     DEFAULT_RUN_EVERY,
     MODE_LABELS,
+    ConfigPanelView,
     PanelState,
     build_panel_embed,
     persist_state,
@@ -107,3 +108,76 @@ def test_custom_duration_parses(text):
 def test_custom_duration_rejects_bad_input():
     with pytest.raises(DurationError):
         parse_duration("nonsense")
+
+
+class FakeInteraction:
+    """Records acknowledgements and edits, sharing an event log with the DB."""
+
+    def __init__(self, events):
+        self.events = events
+        self.response = self
+        self._done = False
+        self.view = None
+
+    def is_done(self):
+        return self._done
+
+    async def defer(self, **kwargs):
+        self._done = True
+        self.events.append("ack")
+
+    async def edit_original_response(self, **kwargs):
+        self.events.append("edit")
+        self.view = kwargs["view"]
+
+
+class EventDB:
+    def __init__(self, events, fail=False):
+        self.events = events
+        self.fail = fail
+
+    async def _record(self):
+        self.events.append("db")
+        if self.fail:
+            raise RuntimeError("db down")
+
+    async def get_rule(self, channel_id):
+        await self._record()
+
+    async def upsert_rule(self, **kwargs):
+        await self._record()
+
+    async def disable_rule(self, channel_id):
+        await self._record()
+        return True
+
+
+@pytest.mark.asyncio
+async def test_channel_selection_acks_first_and_stays_selected():
+    events = []
+    view = ConfigPanelView(EventDB(events), 111, 1, PanelState())
+    interaction = FakeInteraction(events)
+    await view.on_channel_selected(interaction, 222)
+    assert events == ["ack", "db", "edit"]
+    menu = interaction.view.channel_select.to_component_dict()
+    assert [d["id"] for d in menu["default_values"]] == [222]
+    assert view.save_button.disabled is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["on_save", "on_disable"])
+async def test_save_and_disable_ack_before_db(action):
+    events = []
+    view = ConfigPanelView(EventDB(events), 111, 1, PanelState(channel_id=222))
+    await getattr(view, action)(FakeInteraction(events))
+    assert events == ["ack", "db", "edit"]
+
+
+@pytest.mark.asyncio
+async def test_failed_lookup_leaves_channel_unselected():
+    # Otherwise Save could overwrite an existing rule the user never saw.
+    events = []
+    view = ConfigPanelView(EventDB(events, fail=True), 111, 1, PanelState())
+    with pytest.raises(RuntimeError):
+        await view.on_channel_selected(FakeInteraction(events), 222)
+    assert view.state.channel_id is None
