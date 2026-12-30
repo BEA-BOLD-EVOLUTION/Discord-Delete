@@ -10,7 +10,6 @@ from bot.cogs.sweeper_cog import (
     ClearConfirmView,
     SweeperCog,
     SweepResult,
-    missing_permissions,
 )
 
 
@@ -59,7 +58,7 @@ class FakeTextChannel(discord.TextChannel):
 
     def __init__(self, perms):
         self.id = 222
-        self.guild = SimpleNamespace(me=object())
+        self.guild = SimpleNamespace(me=object(), id=111)
         self.perms = perms
         self.history_read = False
 
@@ -116,11 +115,6 @@ async def test_sweep_runs_with_required_permissions():
     assert channel.history_read is True
 
 
-def test_administrator_has_every_required_permission():
-    # permissions_for() resolves Administrator to all permissions.
-    assert missing_permissions(discord.Permissions.all()) == []
-
-
 @pytest.mark.asyncio
 async def test_sweep_command_shows_missing_permission():
     sent = []
@@ -135,9 +129,14 @@ async def test_sweep_command_shows_missing_permission():
         return [SimpleNamespace(channel_id=i) for i in range(12)]
 
     async def run_sweep(rule):
-        return SweepResult(errors=1, problems=[f"<#{rule.channel_id}>: nope"])
+        return SweepResult(
+            errors=1,
+            problems=[f"<#{rule.channel_id}>: nope"],
+            needs_permissions=True,
+        )
 
     cog = _make_cog()
+    cog.bot = SimpleNamespace(application_id=5)
     cog.db = SimpleNamespace(list_rules=list_rules, mark_rule_ran=noop)
     cog._run_sweep = run_sweep
     interaction = SimpleNamespace(
@@ -149,6 +148,8 @@ async def test_sweep_command_shows_missing_permission():
     assert "Not swept" in sent[0]
     assert "<#0>: nope" in sent[0]
     assert "…and 2 more" in sent[0]
+    assert "client_id=5" in sent[0] and "guild_id=111" in sent[0]
+    assert len(sent[0]) < 2000
 
 
 class ClearableChannel(FakeTextChannel):
@@ -167,12 +168,18 @@ class ClearableChannel(FakeTextChannel):
             self._message(3, now - dt.timedelta(seconds=5)),
         ]
 
-    def _message(self, id_, created_at, pinned=False):
+    def _message(
+        self, id_, created_at, pinned=False, type_=discord.MessageType.default
+    ):
         async def delete():
             self.gone.append(id_)
 
         return SimpleNamespace(
-            id=id_, created_at=created_at, pinned=pinned, delete=delete
+            id=id_,
+            created_at=created_at,
+            pinned=pinned,
+            delete=delete,
+            type=type_,
         )
 
     async def history(self, *, before, **kwargs):
@@ -213,7 +220,7 @@ async def _open_clear(channel, include_pinned=False):
     cog.retention_days = 90
     # No rule methods here: /clear must never touch the saved schedule.
     cog.db = SimpleNamespace(log_deletion=log_deletion)
-    cog.bot = SimpleNamespace(get_channel=lambda _id: channel)
+    cog.bot = SimpleNamespace(get_channel=lambda _id: channel, application_id=5)
     interaction = ClearInteraction()
     mode = discord.app_commands.Choice(name="Delete only", value="delete")
     await SweeperCog.clear.callback(cog, interaction, channel, mode, include_pinned)
@@ -274,3 +281,68 @@ async def test_clear_is_admin_only():
     )
     await _make_cog().cog_app_command_error(interaction, caught.value)
     assert "**Administrator**" in sent[0]
+
+
+def _post(channel, id_, pinned=False):
+    """A forum post holding one old message."""
+    post = ClearableChannel()
+    post.id = id_
+    post.messages = post.messages[:1]
+    return SimpleNamespace(
+        id=id_,
+        flags=SimpleNamespace(pinned=pinned),
+        history=post.history,
+        delete_messages=post.delete_messages,
+        gone=post.gone,
+    )
+
+
+class FakeForum(discord.ForumChannel):
+    __slots__ = ("active", "archived")
+
+    def __init__(self):
+        self.id = 222
+        self.guild = SimpleNamespace(me=object(), id=111)
+        self.active = [_post(self, 1), _post(self, 2, pinned=True)]
+        # Post 1 is also listed as archived, as if archived mid-listing.
+        self.archived = [self.active[0], _post(self, 3)]
+
+    @property
+    def threads(self):
+        return self.active
+
+    async def archived_threads(self, *, limit):
+        for post in self.archived:
+            yield post
+
+    def permissions_for(self, member):
+        return discord.Permissions(**ALL_REQUIRED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_pinned,deleted", [(True, 2), (False, 3)])
+async def test_forum_sweep_covers_active_and_archived_posts(skip_pinned, deleted):
+    forum = FakeForum()
+    cog = _make_cog()
+    cog._active_channels = set()
+    cog.bot = SimpleNamespace(get_channel=lambda _id: forum)
+    rule = SimpleNamespace(
+        channel_id=222, max_age_seconds=0, mode="delete", skip_pinned=skip_pinned
+    )
+    result = await cog._run_sweep(rule)
+    assert (result.deleted, result.errors) == (deleted, 0)
+    assert bool(forum.active[1].gone) is not skip_pinned
+
+
+@pytest.mark.asyncio
+async def test_undeletable_system_messages_are_skipped():
+    channel = ClearableChannel()
+    channel.messages = [
+        channel._message(
+            9,
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1),
+            type_=discord.MessageType.thread_starter_message,
+        )
+    ]
+    result = await _sweep(channel)
+    assert result == SweepResult() and channel.gone == []

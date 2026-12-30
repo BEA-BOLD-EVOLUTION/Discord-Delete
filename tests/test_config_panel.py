@@ -118,6 +118,10 @@ class FakeInteraction:
         self.response = self
         self._done = False
         self.view = None
+        self.guild = self
+
+    def get_channel_or_thread(self, channel_id):
+        return None
 
     def is_done(self):
         return self._done
