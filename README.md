@@ -51,6 +51,10 @@ If the bot lacks **View Channel**, **Read Message History** or **Manage
 Messages** in a channel, `/sweep` skips it and lists what's missing. Scheduled
 sweeps write the same warning to the logs.
 
+**Any channel with messages works:** text, announcement, voice, stage, forum,
+media and threads. In a forum, messages are removed from every post but the empty
+posts stay. A text channel's threads are separate; pick the thread itself.
+
 **Durations** accept compact forms: `30d`, `12h`, `45m`, `90s`, `2w`, or
 combinations like `1d12h`. A bare number is seconds.
 
@@ -109,10 +113,12 @@ archive bounded and applies uniformly to every server.
    (archived text will then be empty). Without either, the bot exits on startup
    with a clear message telling you to enable the intent.
 3. Invite the bot with the **`bot`** and **`applications.commands`** scopes and
-   the **Manage Messages** + **Read Message History** permissions
-   (`8192 + 65536 = 73728`). Ready-made invite link for this application:
+   the **View Channel**, **Read Message History**, **Manage Messages** and
+   **Connect** (for voice channels) permissions. This link grants all four when
+   an admin approves it. If the bot is already in the server, open it again to
+   update its role. Channel-specific overrides can still block it. Ready-made invite link for this application:
    ```
-   https://discord.com/api/oauth2/authorize?client_id=1491207826477940877&scope=bot%20applications.commands&permissions=73728
+   https://discord.com/api/oauth2/authorize?client_id=1491207826477940877&scope=bot%20applications.commands&permissions=1123328
    ```
    (Replace the `client_id` if you deploy under a different application.)
 

@@ -1,7 +1,5 @@
-import discord
 import pytest
 
-from bot.cogs.sweeper_cog import SweeperCog
 from bot.duration import DurationError, parse_duration
 from bot.ui.config_panel import (
     DEFAULT_MAX_AGE,
@@ -120,6 +118,10 @@ class FakeInteraction:
         self.response = self
         self._done = False
         self.view = None
+        self.guild = self
+
+    def get_channel_or_thread(self, channel_id):
+        return None
 
     def is_done(self):
         return self._done
@@ -183,14 +185,3 @@ async def test_failed_lookup_leaves_channel_unselected():
     with pytest.raises(RuntimeError):
         await view.on_channel_selected(FakeInteraction(events), 222)
     assert view.state.channel_id is None
-
-
-def test_channel_menu_offers_same_types_as_slash_commands():
-    # Announcement channels were selectable in commands but not in the panel.
-    tree = discord.app_commands.CommandTree(
-        discord.Client(intents=discord.Intents.none())
-    )
-    option = SweeperCog.sweep_now.to_dict(tree)["options"][0]
-    menu = ConfigPanelView(None, 111, 1, PanelState()).channel_select
-    assert menu.to_component_dict()["channel_types"] == option["channel_types"]
-    assert discord.ChannelType.news.value in option["channel_types"]

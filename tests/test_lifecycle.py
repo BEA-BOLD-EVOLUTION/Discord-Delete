@@ -52,3 +52,10 @@ async def test_on_guild_channel_delete_removes_rule():
     await cog.on_guild_channel_delete(SimpleNamespace(id=4242))
 
     assert db.calls == [("delete_rule", 4242)]
+
+
+@pytest.mark.asyncio
+async def test_on_raw_thread_delete_removes_rule():
+    db = FakeDB()
+    await _make_cog(db).on_raw_thread_delete(SimpleNamespace(thread_id=77))
+    assert db.calls == [("delete_rule", 77)]

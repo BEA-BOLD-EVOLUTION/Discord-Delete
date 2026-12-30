@@ -14,6 +14,7 @@ from typing import Any
 
 import discord
 
+from ..channels import SWEEPABLE_TYPES, permission_warning
 from ..duration import DurationError, humanize_duration, parse_duration
 
 log = logging.getLogger(__name__)
@@ -209,7 +210,7 @@ def _channel_defaults(channel_id: int | None) -> list[discord.SelectDefaultValue
 class _ChannelSelect(discord.ui.ChannelSelect):
     def __init__(self, state: PanelState) -> None:
         super().__init__(
-            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            channel_types=SWEEPABLE_TYPES,
             placeholder="Select a channel…",
             min_values=1,
             max_values=1,
@@ -446,6 +447,9 @@ class ConfigPanelView(discord.ui.View):
             f"**{humanize_duration(self.state.run_every_seconds)}**"
             f"{' (skipping pinned)' if self.state.skip_pinned else ''}."
         )
+        channel = interaction.guild.get_channel_or_thread(self.state.channel_id)
+        if channel is not None:
+            summary += permission_warning(channel, interaction.application_id)
         await interaction.edit_original_response(content=summary, embed=None, view=self)
         self.stop()
 

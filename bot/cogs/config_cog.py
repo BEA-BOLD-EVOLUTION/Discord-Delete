@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from ..channels import SweepableChannel, permission_warning
 from ..db import Database
 from ..duration import DurationError, humanize_duration, parse_duration
 from ..ui.config_panel import (
@@ -52,7 +53,7 @@ class ConfigCog(commands.Cog):
     async def set_rule(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel,
+        channel: SweepableChannel,
         max_age: str,
         mode: app_commands.Choice[str],
         run_every: str = "1d",
@@ -85,7 +86,8 @@ class ConfigCog(commands.Cog):
             f"✅ {channel.mention} will age out messages older than "
             f"**{humanize_duration(seconds)}** — **{MODE_LABELS[mode.value]}**, "
             f"running every **{humanize_duration(run_every_seconds)}**"
-            f"{' (skipping pinned)' if skip_pinned else ''}.",
+            f"{' (skipping pinned)' if skip_pinned else ''}."
+            f"{permission_warning(channel, interaction.application_id)}",
             ephemeral=True,
         )
 
@@ -93,7 +95,7 @@ class ConfigCog(commands.Cog):
     @app_commands.describe(channel="The channel to stop managing.")
     @app_commands.checks.has_permissions(administrator=True)
     async def disable_rule(
-        self, interaction: discord.Interaction, channel: discord.TextChannel
+        self, interaction: discord.Interaction, channel: SweepableChannel
     ) -> None:
         existed = await self.db.disable_rule(channel.id)
         if existed:
@@ -108,7 +110,7 @@ class ConfigCog(commands.Cog):
     async def status(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel | None = None,
+        channel: SweepableChannel | None = None,
     ) -> None:
         target = channel or interaction.channel
         rule = await self.db.get_rule(target.id)
@@ -177,7 +179,7 @@ class ConfigCog(commands.Cog):
     async def setup_panel(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel | None = None,
+        channel: SweepableChannel | None = None,
     ) -> None:
         # Discord drops the interaction after 3s, so acknowledge before the DB.
         await interaction.response.defer(ephemeral=True)
@@ -214,6 +216,14 @@ class ConfigCog(commands.Cog):
         """Clean up a rule when its channel is deleted for good."""
         if await self.db.delete_rule(channel.id):
             log.info("Channel %d deleted; removed its aging rule.", channel.id)
+
+    @commands.Cog.listener()
+    async def on_raw_thread_delete(
+        self, payload: discord.RawThreadDeleteEvent
+    ) -> None:
+        """Clean up a rule when its thread is deleted for good."""
+        if await self.db.delete_rule(payload.thread_id):
+            log.info("Thread %d deleted; removed its aging rule.", payload.thread_id)
 
     async def cog_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError

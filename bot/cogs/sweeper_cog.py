@@ -6,12 +6,14 @@ import datetime as dt
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import get_args
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
 from .. import archive
+from ..channels import SweepableChannel, grant_hint, missing_permissions
 from ..db import ChannelRule, Database
 from ..ui.config_panel import MODE_LABELS
 
@@ -21,24 +23,20 @@ log = logging.getLogger(__name__)
 BULK_DELETE_MAX_AGE = dt.timedelta(days=14)
 BULK_DELETE_BATCH = 100
 
-# Everything a sweep needs in a channel. Without Read Message History, Discord
-# returns an empty history instead of an error, so this must be checked upfront.
-REQUIRED_PERMISSIONS = {
-    "view_channel": "View Channel",
-    "read_message_history": "Read Message History",
-    "manage_messages": "Manage Messages",
-}
 # Keeps the /sweep summary under Discord's 2000-character message limit.
 MAX_PROBLEMS_SHOWN = 10
 
-
-def missing_permissions(permissions: discord.Permissions) -> list[str]:
-    """Display names of the permissions a sweep needs but doesn't have."""
-    return [
-        label
-        for name, label in REQUIRED_PERMISSIONS.items()
-        if not getattr(permissions, name)
-    ]
+# System messages Discord never allows anyone to delete.
+UNDELETABLE_TYPES = frozenset(
+    {
+        discord.MessageType.recipient_add,
+        discord.MessageType.recipient_remove,
+        discord.MessageType.call,
+        discord.MessageType.channel_name_change,
+        discord.MessageType.channel_icon_change,
+        discord.MessageType.thread_starter_message,
+    }
+)
 
 
 @dataclass
@@ -48,15 +46,18 @@ class SweepResult:
     errors: int = 0
     # User-facing reasons a channel could not be swept.
     problems: list[str] = field(default_factory=list)
+    # Whether granting the bot permissions would help.
+    needs_permissions: bool = False
 
     def add(self, other: "SweepResult") -> None:
         self.archived += other.archived
         self.deleted += other.deleted
         self.errors += other.errors
         self.problems.extend(other.problems)
+        self.needs_permissions |= other.needs_permissions
 
 
-def build_summary(title: str, total: SweepResult) -> str:
+def build_summary(title: str, total: SweepResult, hint: str = "") -> str:
     """Render a sweep's outcome for the admin who ran it."""
     summary = (
         f"{title}\n"
@@ -72,6 +73,8 @@ def build_summary(title: str, total: SweepResult) -> str:
         hidden = len(total.problems) - MAX_PROBLEMS_SHOWN
         if hidden > 0:
             summary += f"\n• …and {hidden} more"
+    if total.needs_permissions and hint:
+        summary += f"\n\n{hint}"
     return summary
 
 
@@ -79,7 +82,7 @@ class ClearConfirmView(discord.ui.View):
     """Confirmation for ``/clear``. Nothing is deleted until it's pressed."""
 
     def __init__(
-        self, cog: "SweeperCog", channel: discord.TextChannel, rule: ChannelRule
+        self, cog: "SweeperCog", channel: SweepableChannel, rule: ChannelRule
     ) -> None:
         super().__init__(timeout=60)
         self.cog = cog
@@ -255,12 +258,17 @@ class SweeperCog(commands.Cog):
                         f"<#{rule.channel_id}>: I can't open this channel. "
                         "Check that I have **View Channel**."
                     )
+                    result.needs_permissions = True
                     return result
 
-            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            if not isinstance(channel, get_args(SweepableChannel)):
+                result.errors += 1
+                result.problems.append(
+                    f"<#{rule.channel_id}>: this type of channel has no messages."
+                )
                 return result
 
-            missing = missing_permissions(channel.permissions_for(channel.guild.me))
+            missing = missing_permissions(channel)
             if missing:
                 log.warning(
                     "Channel %d not swept; missing permissions: %s",
@@ -271,73 +279,115 @@ class SweeperCog(commands.Cog):
                 result.problems.append(
                     f"<#{rule.channel_id}>: I'm missing **{', '.join(missing)}**."
                 )
+                result.needs_permissions = True
                 return result
 
-            now = dt.datetime.now(dt.timezone.utc)
-            cutoff = now - dt.timedelta(seconds=rule.max_age_seconds)
-            recent_batch: list[discord.Message] = []
-
             try:
-                async for message in channel.history(
-                    before=cutoff, limit=None, oldest_first=True
-                ):
-                    if rule.skip_pinned and message.pinned:
-                        continue
-
-                    if rule.mode == "archive_delete":
-                        try:
-                            await self.db.archive_message(archive.serialize(message))
-                            result.archived += 1
-                        except Exception:  # noqa: BLE001 - don't delete if archive failed
-                            log.exception(
-                                "Failed to archive message %d; skipping delete.",
-                                message.id,
-                            )
-                            result.errors += 1
-                            continue
-
-                    age = now - message.created_at
-                    if age < BULK_DELETE_MAX_AGE:
-                        recent_batch.append(message)
-                        if len(recent_batch) >= BULK_DELETE_BATCH:
-                            result.deleted += await self._bulk_delete(
-                                channel, recent_batch
-                            )
-                            recent_batch = []
-                    else:
-                        outcome = await self._delete_one(message)
-                        if outcome is True:
-                            result.deleted += 1
-                        elif outcome is False:
-                            result.errors += 1
-                        # outcome is None -> already gone; not counted.
-
-                    # Progress log for large backlogs (old messages delete slowly
-                    # one-by-one under Discord's rate limits).
-                    processed = result.deleted + result.errors
-                    if processed and processed % 250 == 0:
-                        log.info(
-                            "Channel %d sweep in progress: %d deleted so far.",
-                            rule.channel_id,
-                            result.deleted,
-                        )
-
-                if recent_batch:
-                    result.deleted += await self._bulk_delete(channel, recent_batch)
-            except discord.Forbidden:
-                log.warning(
-                    "Missing permissions to read history in %d.", rule.channel_id
-                )
-                result.errors += 1
+                # One cutoff for every post, so nothing sent mid-sweep is deleted.
+                now = dt.datetime.now(dt.timezone.utc)
+                targets = await self._targets(channel, rule)
             except discord.HTTPException as exc:
-                log.warning(
-                    "HTTP error sweeping channel %d: %s", rule.channel_id, exc
-                )
+                log.warning("Cannot list posts in %d: %s", rule.channel_id, exc)
                 result.errors += 1
+                return result
+            for target in targets:
+                await self._sweep_messages(target, rule, now, result)
         finally:
             self._active_channels.discard(rule.channel_id)
 
         return result
+
+    async def _targets(
+        self, channel: SweepableChannel, rule: ChannelRule
+    ) -> list[discord.abc.Messageable]:
+        """The places holding this channel's messages.
+
+        A forum has no messages of its own; they live in its posts. Archived
+        posts are included, since Discord allows deleting messages in them.
+        """
+        if not isinstance(channel, discord.ForumChannel):
+            return [channel]
+        posts = {post.id: post for post in channel.threads}
+        async for post in channel.archived_threads(limit=None):
+            posts.setdefault(post.id, post)
+        return [
+            post
+            for post in posts.values()
+            if not (rule.skip_pinned and post.flags.pinned)
+        ]
+
+    async def _sweep_messages(
+        self,
+        channel: discord.abc.Messageable,
+        rule: ChannelRule,
+        now: dt.datetime,
+        result: SweepResult,
+    ) -> None:
+        """Age out one place's messages, adding the outcome to ``result``."""
+        cutoff = now - dt.timedelta(seconds=rule.max_age_seconds)
+        recent_batch: list[discord.Message] = []
+
+        try:
+            async for message in channel.history(
+                before=cutoff, limit=None, oldest_first=True
+            ):
+                if rule.skip_pinned and message.pinned:
+                    continue
+                if message.type in UNDELETABLE_TYPES:
+                    continue
+
+                if rule.mode == "archive_delete":
+                    try:
+                        await self.db.archive_message(archive.serialize(message))
+                        result.archived += 1
+                    except Exception:  # noqa: BLE001 - don't delete if archive failed
+                        log.exception(
+                            "Failed to archive message %d; skipping delete.",
+                            message.id,
+                        )
+                        result.errors += 1
+                        continue
+
+                age = now - message.created_at
+                if age < BULK_DELETE_MAX_AGE:
+                    recent_batch.append(message)
+                    if len(recent_batch) >= BULK_DELETE_BATCH:
+                        result.deleted += await self._bulk_delete(
+                            channel, recent_batch
+                        )
+                        recent_batch = []
+                else:
+                    outcome = await self._delete_one(message)
+                    if outcome is True:
+                        result.deleted += 1
+                    elif outcome is False:
+                        result.errors += 1
+                    # outcome is None -> already gone; not counted.
+
+                # Progress log for large backlogs (old messages delete slowly
+                # one-by-one under Discord's rate limits).
+                processed = result.deleted + result.errors
+                if processed and processed % 250 == 0:
+                    log.info(
+                        "Channel %d sweep in progress: %d deleted so far.",
+                        channel.id,
+                        result.deleted,
+                    )
+
+            if recent_batch:
+                result.deleted += await self._bulk_delete(channel, recent_batch)
+        except discord.Forbidden:
+            log.warning(
+                "Missing permissions to read history in %d.", channel.id
+            )
+            result.errors += 1
+            result.problems.append(f"<#{channel.id}>: Discord refused me access.")
+            result.needs_permissions = True
+        except discord.HTTPException as exc:
+            log.warning(
+                "HTTP error sweeping channel %d: %s", channel.id, exc
+            )
+            result.errors += 1
 
     async def _bulk_delete(
         self, channel: discord.abc.Messageable, messages: list[discord.Message]
@@ -384,7 +434,7 @@ class SweeperCog(commands.Cog):
     async def sweep_now(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel | None = None,
+        channel: SweepableChannel | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
 
@@ -430,7 +480,9 @@ class SweeperCog(commands.Cog):
                     )
 
         summary = build_summary(
-            f"🧹 Sweep complete across **{len(rules)}** channel(s):", total
+            f"🧹 Sweep complete across **{len(rules)}** channel(s):",
+            total,
+            grant_hint(self.bot.application_id, interaction.guild_id),
         )
         await interaction.followup.send(summary, ephemeral=True)
 
@@ -455,15 +507,16 @@ class SweeperCog(commands.Cog):
     async def clear(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel,
+        channel: SweepableChannel,
         mode: app_commands.Choice[str],
         include_pinned: bool = False,
     ) -> None:
-        missing = missing_permissions(channel.permissions_for(channel.guild.me))
+        missing = missing_permissions(channel)
         if missing:
             await interaction.response.send_message(
                 f"⚠️ I can't clear {channel.mention}. I'm missing "
-                f"**{', '.join(missing)}** there.",
+                f"**{', '.join(missing)}** there.\n"
+                f"{grant_hint(self.bot.application_id, channel.guild.id)}",
                 ephemeral=True,
             )
             return
@@ -489,9 +542,14 @@ class SweeperCog(commands.Cog):
             if mode.value == "archive_delete"
             else "**No copy is kept.**"
         )
+        posts = (
+            " The forum's posts will stay, but empty."
+            if isinstance(channel, discord.ForumChannel)
+            else ""
+        )
         await interaction.response.send_message(
             f"⚠️ Delete {target} in {channel.mention}, however old or new? {copy} "
-            "This can't be undone in Discord.",
+            f"This can't be undone in Discord.{posts}",
             view=ClearConfirmView(self, channel, rule),
             ephemeral=True,
         )
@@ -499,7 +557,7 @@ class SweeperCog(commands.Cog):
     async def clear_channel(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel,
+        channel: SweepableChannel,
         rule: ChannelRule,
     ) -> None:
         """Empty a channel after confirmation, then record and report it."""
@@ -528,7 +586,11 @@ class SweeperCog(commands.Cog):
                 )
         try:
             await interaction.followup.send(
-                build_summary(f"🧹 Finished clearing {channel.mention}:", result),
+                build_summary(
+                    f"🧹 Finished clearing {channel.mention}:",
+                    result,
+                    grant_hint(self.bot.application_id, rule.guild_id),
+                ),
                 ephemeral=True,
             )
         except discord.HTTPException:
